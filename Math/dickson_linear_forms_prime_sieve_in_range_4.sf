@@ -72,7 +72,7 @@ func next_prime_entry(st) {
 
     loop {
         if (st{:p_idx} >= primes.len) {
-            var last_p = (primes[-1] // 1)
+            var last_p = (primes[-1] \\ 1)
             primes.append(primes(last_p + 1, (2 * last_p) + 1000)...)
         }
 
@@ -189,8 +189,7 @@ func make_table(group) {
     var Q   = 1
     var tab = [true]
 
-    for g in (group) {
-        var (p, S) = g...
+    for p,S in (group) {
         var ok = p.of(false)
         S.each { ok[_] = true }
         tab = (^(Q * p)).map { tab[_ % Q] && ok[_ % p] }
