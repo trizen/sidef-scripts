@@ -1,0 +1,461 @@
+#!/usr/bin/ruby
+
+# Find the integers m in [A, B] (or the least m >= 1) for which all linear forms
+#
+#   a_1*m + b_1,  a_2*m + b_2,  ...,  a_k*m + b_k
+#
+# are simultaneously prime (Dickson's conjecture / Schinzel's Hypothesis H).
+#
+# Method:
+#   For each prime p, the residues avoiding m == -b_i / a_i (mod p) form the admissible
+#   set S_p of density |S_p| / p, ranked by selectivity log(p / |S_p|) / log(|S_p|).
+#
+#   1. Wheel:   CRT product of S_p for the most selective primes, producing sorted
+#               admissible residues R (mod M) with M = prod(p).
+#   2. Tables:  subsequent selective primes are grouped into boolean lookup tables of
+#               period Q = prod(p), filtering candidates via tab[(q + r) mod Q] where
+#               q = base mod Q is updated incrementally on each period.
+#   3. Test:    surviving m = base + r are tested against all linear forms (smallest first).
+
+define (
+    MAX_WHEEL  = (1 << 20),
+    TABLE_SIZE = (1 << 18),
+    MAX_TABLES = 24,
+)
+
+# Index of the first element >= x in the sorted array R.
+func lower_bound(R, x) {
+    var (lo, hi) = (0, R.len)
+    while (lo < hi) {
+        var mid = ((lo + hi) >> 1)
+        R[mid] < x ? (lo = mid + 1) : (hi = mid)
+    }
+    return lo
+}
+
+# True iff a*m + b is prime for every [a, b] in forms.
+func is_solution(m, forms) {
+    forms.all { |f| is_prime((f[0] * m) + f[1]) }
+}
+
+# Admissible residues S_p (mod p) and selectivity score for prime p, or nil if S_p == {0..p-1}.
+func prime_residues(forms, p) {
+    var bad = p.of(false)
+    var bad_cnt = 0
+
+    for f in (forms) {
+        var a = (f[0] % p)
+        next if a.is_zero
+        var r = mulmod(-f[1], invmod(a, p), p)
+        if (!bad[r]) {
+            bad[r] = true
+            bad_cnt++
+            break if (bad_cnt == p)
+        }
+    }
+
+    return nil if bad_cnt.is_zero
+
+    var S = (bad_cnt == p ? [] : (^p).grep { !bad[_] })
+    var s = S.len
+    var score = (s == 0 ? 2e9 : (s == 1 ? (1e9 - p) : (log(p / s) / log(s))))
+
+    return [p, S, score]
+}
+
+# Lazily evaluate primes until the globally most selective remaining prime is known.
+func next_prime_entry(st) {
+    var forms  = st{:forms}
+    var k      = forms.len
+    var primes = st{:primes}
+    var ready  = st{:ready}
+
+    loop {
+        if (st{:p_idx} >= primes.len) {
+            var last_p = (primes[-1] // 1)
+            primes.append(primes(last_p + 1, (2 * last_p) + 1000)...)
+        }
+
+        if (st{:p_idx} < primes.len) {
+            var np = primes[st{:p_idx}]
+            var max_score = (np <= (k + 1) ? 2e9 : (log(np / (np - k)) / log(np - k)))
+
+            if (ready.is_empty || (max_score > ready[0][2])) {
+                st{:p_idx}++
+                var entry = (prime_residues(forms, np) || next)
+
+                var (lo, hi) = (0, ready.len)
+                while (lo < hi) {
+                    var mid = ((lo + hi) >> 1)
+                    ready[mid][2] >= entry[2] ? (lo = mid + 1) : (hi = mid)
+                }
+                ready.insert(lo, entry)
+                next
+            }
+        }
+
+        return ready.shift
+    }
+}
+
+# Initialize sieve state for a set of coprime linear forms.
+func new_sieve(forms) {
+    var bound = nth_prime_upper((forms.len * 8) + 256)
+    Hash(
+        forms        => forms,
+        primes       => primes(2, bound),
+        p_idx        => 0,
+        ready        => [],
+        table_pool   => [],
+        wheel_primes => [],
+        M            => 1,
+        R            => [0],
+        tab          => Hash(),
+    )
+}
+
+# Extend the CRT wheel (M, R) with selective primes while pruning outweighs wheel growth.
+func grow_wheel(st, W) {
+    var k          = st{:forms}.len
+    var work_scale = (k >= 8 ? (16 + k) : 15)
+    var tpool      = st{:table_pool}
+
+    while (!st{:R}.is_empty) {
+        var from_tpool = false
+        var cand
+
+        if (!tpool.is_empty) {
+            var next_lazy = next_prime_entry(st)
+            if (!defined(next_lazy) || (tpool[0][2] >= next_lazy[2])) {
+                st{:ready}.unshift(next_lazy) if defined(next_lazy)
+                cand = tpool[0]
+                from_tpool = true
+            }
+            else {
+                cand = next_lazy
+            }
+        }
+        else {
+            cand = (next_prime_entry(st) || break)
+        }
+
+        var (p, S) = cand...
+        var (M, R, s) = (st{:M}, st{:R}, S.len)
+
+        if (s.is_zero) {
+            tpool.shift if from_tpool
+            st{:wheel_primes}.append(cand)
+            st{:R}   = []
+            st{:M}   = (M * p)
+            st{:tab} = Hash()
+            break
+        }
+
+        if (((R.len * s) > MAX_WHEEL) || ((M * (p * s)) >= ((W * work_scale) * (p - s)))) {
+            st{:ready}.unshift(cand) if !from_tpool
+            break
+        }
+
+        tpool.shift if from_tpool
+        st{:wheel_primes}.append(cand)
+
+        # CRT lift: x = r + M*t lies in S_p (mod p) iff t == (u - r)/M == sigma_u - rho_r (mod p).
+        # Bucketing by t in 0..p-1 yields the lifted residues in sorted order.
+        var Minv  = invmod(M % p, p)
+        var sigma = S.map { mulmod(_, Minv, p) }
+        var T     = (^p).map { |rho|
+            sigma.map { (_ - rho) % p }.sort
+        }
+
+        var bucket = p.of { [] }
+        for r in (R) {
+            var rho = (((r % p) * Minv) % p)
+            for t in (T[rho]) {
+                bucket[t].append(r + (M * t))
+            }
+        }
+
+        var next_R = []
+        bucket.each { next_R.append(_...) }
+
+        st{:R}   = next_R
+        st{:M}   = (M * p)
+        st{:tab} = Hash()
+    }
+}
+
+# Boolean indicator table of period Q = prod(p) for a group of primes.
+func make_table(group) {
+    var Q   = 1
+    var tab = [true]
+
+    for g in (group) {
+        var (p, S) = g...
+        var ok = p.of(false)
+        S.each { ok[_] = true }
+        tab = (^(Q * p)).map { tab[_ % Q] && ok[_ % p] }
+        Q *= p
+    }
+
+    return [Q, tab]
+}
+
+# Group subsequent selective primes into lookup tables while table size <= 5 * candidates.
+func build_tables(st, W) {
+    var (M, R) = (st{:M}, st{:R})
+    var used = [st{:wheel_primes}...]
+    return ([], [], used) if R.is_empty
+
+    var cand  = ((W * R.len) / M)
+    var tpool = st{:table_pool}
+    var idx   = 0
+    var (Q, tab) = ([], [])
+
+    while (tab.len < MAX_TABLES) {
+        var Qmax = min(5 * cand, TABLE_SIZE)
+        var (Qg, pass, group) = (1, 1, [])
+
+        loop {
+            if (idx >= tpool.len) {
+                var nxt = (next_prime_entry(st) || break)
+                tpool.append(nxt)
+            }
+            var g = tpool[idx]
+            break if ((Qg * g[0]) > Qmax)
+            idx++
+            group.append(g)
+            Qg   *= g[0]
+            pass *= (g[1].len / g[0])
+        }
+
+        break if (group.is_empty || (pass > 0.9))
+
+        var key = group.map { _[0] }.join(',')
+        if (!st{:tab}.exists(key)) {
+            st{:tab}{key} = make_table(group)
+        }
+        var t = st{:tab}{key}
+        Q.append(t[0])
+        tab.append(t[1])
+        used.append(group...)
+        cand *= pass
+    }
+
+    return (Q, tab, used)
+}
+
+# Sorted list of integers m in [A, B] such that a*m + b is prime for every [a, b] in pairs.
+# When limit is given, returns at most the smallest limit solutions.
+func linear_forms_primes_range(A, B, pairs, limit = nil) {
+    return [] if (defined(limit) && (limit <= 0))
+    return [] if ((A > B) || pairs.is_empty)
+
+    var active = []
+
+    # Reduce degenerate forms (a == 0 or gcd(a, b) > 1).
+    for pair in (pairs) {
+        var (a, b) = pair...
+        if (a.is_zero) {
+            return [] if !is_prime(b)
+            next
+        }
+        var g = gcd(a, b)
+        if (g > 1) {
+            var num = (g - b)
+            return [] if !(num % a).is_zero
+            var m0 = (num / a)
+            return (((A <= m0) && (m0 <= B) && is_solution(m0, pairs)) ? [m0] : [])
+        }
+        active.append([a, b])
+    }
+
+    if (active.is_empty) {
+        var all = []
+        for (var m = A; m <= B; m++) {
+            all.append(m)
+            break if (defined(limit) && (all.len >= limit))
+        }
+        return all
+    }
+
+    # Order smallest forms first so composite candidates fail fast.
+    active = active.sort { |u, v| (u[0].abs <=> v[0].abs) || (u[1].abs <=> v[1].abs) }
+
+    var W = ((B - A) + 1)
+
+    # Tiny-range shortcut for W <= 24.
+    if (W <= 24) {
+        var sol = []
+        for (var m = A; m <= B; m++) {
+            if (is_solution(m, active)) {
+                sol.append(m)
+                break if (defined(limit) && (sol.len >= limit))
+            }
+        }
+        return sol
+    }
+
+    # Cache sieve state across calls with the same active form set.
+    static sieve_cache = Hash()
+    static sieve_order = []
+
+    var key = active.map { "#{_[0]},#{_[1]}" }.join(';')
+    if (!sieve_cache.exists(key)) {
+        sieve_cache.delete(sieve_order.shift) if (sieve_order.len >= 16)
+        sieve_cache{key} = new_sieve(active)
+        sieve_order.append(key)
+    }
+    var st = sieve_cache{key}
+
+    grow_wheel(st, W)
+    var (M, R) = (st{:M}, st{:R})
+    var (Q, tab, used) = build_tables(st, W)
+
+    # Exact exception set: sieved primes p equal to a*m + b (omitted from wheel/tables).
+    var exc = Hash()
+    if (!used.is_empty) {
+        var used_sorted = used.sort { |u, v| u[0] <=> v[0] }
+        var (p_min, p_max) = (used_sorted[0][0], used_sorted[-1][0])
+
+        for f in (active) {
+            var (a, b) = f...
+            var (vA, vB) = ((a * A) + b, (a * B) + b)
+            var (lo_p, hi_p) = (vA <= vB ? (vA, vB) : (vB, vA))
+
+            next if ((lo_p > p_max) || (hi_p < p_min))
+
+            for item in (used_sorted) {
+                var p = item[0]
+                next if (p < lo_p)
+                break if (p > hi_p)
+                var num = (p - b)
+                next if !(num % a).is_zero
+                var m = (num / a)
+                exc{m} = m if ((A <= m) && (m <= B))
+            }
+        }
+    }
+
+    var exc_sol = exc.values.grep { is_solution(_, active) }.sort
+    var ei      = 0
+    var sol     = []
+
+    if (!R.is_empty) {
+        var base   = (A - (A % M))
+        var q      = Q.map { base % _ }
+        var step_q = Q.map { M % _ }
+        var nQ     = Q.len
+
+        while (base <= B) {
+            while ((ei < exc_sol.len) && (exc_sol[ei] <= base) && (!defined(limit) || (sol.len < limit))) {
+                sol.append(exc_sol[ei++])
+            }
+            break if (defined(limit) && (sol.len >= limit))
+
+            var lo = (base < A ? lower_bound(R, A - base) : 0)
+            var hi = ((B - base) < M ? lower_bound(R, (B - base) + 1) : R.len)
+
+            for i in (lo ..^ hi) {
+                var r = R[i]
+
+                var ok = true
+                for j in (^nQ) {
+                    if (!tab[j][(q[j] + r) % Q[j]]) {
+                        ok = false
+                        break
+                    }
+                }
+                next if !ok
+
+                var m = (base + r)
+                next if !is_solution(m, active)
+
+                while ((ei < exc_sol.len) && (exc_sol[ei] < m) && (!defined(limit) || (sol.len < limit))) {
+                    sol.append(exc_sol[ei++])
+                }
+                break if (defined(limit) && (sol.len >= limit))
+
+                sol.append(m)
+                break if (defined(limit) && (sol.len >= limit))
+            }
+
+            break if (defined(limit) && (sol.len >= limit))
+
+            base += M
+            for j in (^nQ) {
+                var nq = (q[j] + step_q[j])
+                q[j] = (nq >= Q[j] ? (nq - Q[j]) : nq)
+            }
+        }
+    }
+
+    while ((ei < exc_sol.len) && (!defined(limit) || (sol.len < limit))) {
+        sol.append(exc_sol[ei++])
+    }
+
+    return sol
+}
+
+# Variadic convenience wrapper: linear_forms_primes(A, B, [a1, b1], [a2, b2], ...)
+func linear_forms_primes(A, B, *pairs) {
+    linear_forms_primes_range(A, B, pairs)
+}
+
+# Least m >= 1 such that all linear forms are prime (the range doubles; the wheel is reused).
+func find_first(forms) {
+    var (A, B) = (1, 1 << 10)
+    loop {
+        var sol = linear_forms_primes_range(A, B, forms, 1)
+        return sol[0] if !sol.is_empty
+        (A, B) = (B + 1, 2 * B)
+    }
+}
+
+# Tests
+assert_eq(linear_forms_primes(1, 41, [1, 41]),                                           %n[2, 6, 12, 18, 20, 26, 30, 32, 38])
+assert_eq(linear_forms_primes(1, 50, [1, 1]),                                            %n[1, 2, 4, 6, 10, 12, 16, 18, 22, 28, 30, 36, 40, 42, 46])
+assert_eq(linear_forms_primes(1, 100, [1, 1], [2, 1]),                                   %n[1, 2, 6, 18, 30, 36, 78, 96])
+assert_eq(linear_forms_primes(1, 1000, [1, 1], [2, 1], [3, 1]),                          %n[2, 6, 36, 210, 270, 306, 330, 336, 600, 726])
+assert_eq(linear_forms_primes(1, 10000, [1, 1], [2, 1], [3, 1], [4, 1]),                 %n[330, 1530, 3060, 4260, 4950, 6840])
+assert_eq(linear_forms_primes(1, 12000, [1, 1], [2, 1], [3, 1], [4, 1], [5, 1]),         %n[10830])
+assert_eq(linear_forms_primes(9538620, 9993270, [1, 1], [2, 1], [3, 1], [4, 1], [5, 1]), %n[9538620, 9780870, 9783060, 9993270])
+assert_eq(linear_forms_primes(9538620 + 1, 9993270, [1, 1], [2, 1], [3, 1], [4, 1], [5, 1]), %n[9780870, 9783060, 9993270])
+
+assert_eq(linear_forms_primes(1, 1000, [1, -1], [2, -1], [3, -1]),           %n[4, 6, 24, 30, 84, 90, 174, 234, 240, 294, 420, 660, 954])
+assert_eq(linear_forms_primes(1, 10000, [1, -1], [2, -1], [3, -1], [4, -1]), %n[6, 90, 1410, 1890])
+assert_eq(linear_forms_primes(1, 500, [2, -1], [4, -1], [6, -1]),            %n[2, 3, 12, 15, 42, 45, 87, 117, 120, 147, 210, 330, 477])
+assert_eq(linear_forms_primes(1, 500, [2, 1], [4, 3], [8, 7]),               %n[2, 5, 20, 44, 89, 179, 254, 359])
+assert_eq(linear_forms_primes(253, 254, [2, 1], [4, 3], [8, 7]),             %n[254])
+assert_eq(linear_forms_primes(1, 500, [2, -1], [4, -1], [8, -1]),            %n[3, 6, 21, 45, 90, 180, 255, 360])
+assert_eq(linear_forms_primes(1, 500, [2, -1], [4, -1], [8, -1], [16, -1]),  %n[3, 45, 90, 180, 255])
+assert_eq(linear_forms_primes(1, 500, [17, 1], [23, 5]),                     %n[18, 24, 66, 126, 186, 216, 378, 384, 426])
+
+assert_eq(linear_forms_primes(1, 500, [17, 4], [15, -8], [19, 2]), %n[5, 9, 11, 65, 75, 105, 125, 159, 191, 221, 231, 291, 341, 369, 419, 461, 471, 479])
+assert_eq(linear_forms_primes(1, 500, [17, 4], [15, +8], [19, 2]), %n[5, 11, 45, 65, 105, 159, 161, 189, 221, 275, 291, 299, 431, 479])
+
+assert_eq(linear_forms_primes(1_000_000, 1_000_010, [1, -1_000_000]), %n[1_000_002, 1_000_003, 1_000_005, 1_000_007])
+assert_eq(linear_forms_primes(600, 603, [0, 2]),                     %n[600, 601, 602, 603])
+assert_eq(linear_forms_primes(600, 603, [0, 4]),                     %n[])
+assert_eq(linear_forms_primes(-5, 5, [2, 4], [1, 2]),                %n[])
+assert_eq(linear_forms_primes(-5, 5, [2, 4], [1, 3]),                %n[-1])
+assert_eq(linear_forms_primes(1, 10, [-1, 8], [1, 2]),               %n[1, 3, 5])
+assert_eq(linear_forms_primes(1, 100, [1, 0], [1, 1]),               %n[2])
+
+assert_eq(linear_forms_primes((2**128) + 1, (2**128) + 10000, [1, 0], [1, 2]), %n[340282366920938463463374607431768213887, 340282366920938463463374607431768214757])
+assert_eq(linear_forms_primes(1, 10000, [1, 0], [1, 2**128]),                 %n[421, 463, 757, 1783, 3301, 3907, 4201, 5647, 6067, 6337, 7933, 7963, 9547])
+assert_eq(linear_forms_primes_range(1, 1000, [[1, 1], [2, 1], [3, 1]], 3),     %n[2, 6, 36])
+assert_eq(linear_forms_primes_range(1, 20, [[1, 1]], 2),                       %n[1, 2])
+assert_eq(linear_forms_primes_range(1, 1000, [[1, 1]], 0),                     %n[])
+
+func f(n, multiple = 1, alpha = 1) {
+    find_first((1..n).map { [multiple * _, alpha] })
+}
+
+assert_eq((1..8).map { f(_, 1, +1) }, %n[1, 1, 2, 330, 10830, 25410, 512820, 512820])     # A088250
+assert_eq((1..8).map { f(_, 1, -1) }, %n[3, 3, 4, 6, 6, 154770, 2894220, 2894220])        # A088651
+assert_eq((1..8).map { f(_, 9, +1) }, %n[2, 2, 4, 170, 9860, 23450, 56980, 56980])         # A372238
+assert_eq((1..8).map { f(_, 2, -1) }, %n[2, 2, 2, 3, 3, 77385, 1447110, 1447110])          # A124492
+assert_eq((1..8).map { f(_, 2, +1) }, %n[1, 1, 1, 165, 5415, 12705, 256410, 256410])       # A071576
+
+say "** All tests passed!"
+
