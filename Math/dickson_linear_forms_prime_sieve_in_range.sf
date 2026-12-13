@@ -9,31 +9,20 @@
 #   https://oeis.org/A372238/a372238.gp.txt
 #   https://en.wikipedia.org/wiki/Dickson%27s_conjecture
 
-func remainders_for_primes(primes, terms) is cached {
+func combine_crt(arr, M, p, S_p) {
 
-    var res = [[0, 1]]
-    var M   = 1
+    var Minv_mod_p = invmod(M % p, p)
 
-    primes.each {|p|
-
-        var rems = (^p -> grep {|m| terms.none {|k| p.is_ntf(k[0]*m + k[1]) } })
-
-        if (rems.len == p) {
-            next    # skip trivial primes
-        }
-
-        var nres = []
-        res.each {|r|
-            rems.each {|rem|
-                nres << [Math.chinese(r, [rem, p]), lcm(p, r[1])]
+    gather {
+        arr.each {|r|
+            S_p.each {|s|
+                var k = ((s - (r % p)) % p)
+                k = ((k * Minv_mod_p) % p)
+                var x = ((k*M + r) % (M * p))
+                take(x)
             }
         }
-
-        res = nres
-        M *= p
     }
-
-    return (M, res.map { .head }.sort)
 }
 
 func linear_form_primes_in_range(A, B, terms) {
@@ -46,41 +35,37 @@ func linear_form_primes_in_range(A, B, terms) {
     var max_p  = nth_prime(min(terms_len, range_size))
     var primes = max_p.primes
 
-    var (M, r) = remainders_for_primes(primes, terms)
-    var d = r.diffs
+    var residues = [0]
+    var M        = 1
 
-    while (!d.is_empty && (d[0] == 0)) {
-        d.shift
-    }
+    primes.each {|p|
+        var S_p = (^p -> grep {|m| terms.none {|k| p.is_ntf(k[0]*m + k[1]) } })
 
-    d << (r[0] + M - r[-1])
-
-    var m      = r[0]
-    var d_len  = d.len
-
-    with (d.sum) {|d_sum|
-        m += d_sum*idiv(A, d_sum)
-    }
-
-    var j = 0
-
-    while (m < A) {
-        m += d[j++ % d_len]
-    }
-
-    var arr = []
-
-    loop {
-
-        if (terms.all {|k| is_prime(k[0]*m + k[1]) }) {
-            arr << m
+        if (p == S_p.len) {
+            next      # skip trivial primes
         }
 
-        m += d[j++ % d_len]
-        break if (m > B)
+        residues = combine_crt(residues, M, p, S_p)
+        M *= p
     }
 
-    return arr
+    var solutions = []
+
+    residues.each {|r|
+        var from = (r + idiv(A, M)*M)
+
+        while (from < A) {
+            from += M
+        }
+
+        for m in (from .. B `by` M) {
+            if (terms.all {|k| k[0]*m + k[1] -> is_prime }) {
+                solutions << m
+            }
+        }
+    }
+
+    return solutions.sort
 }
 
 assert_eq(linear_form_primes_in_range(1, 41, [[1, 41]]), %n[2, 6, 12, 18, 20, 26, 30, 32, 38])
