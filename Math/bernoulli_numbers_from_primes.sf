@@ -12,34 +12,53 @@
 
 func bern_from_primes(n) {
 
-    n == 0 && return 1
-    n == 1 && return 1/2
-    n  < 0 && return NaN
-    n  & 1 && return 0
+    n.is_int || return NaN
+    n < 0    && return NaN
+    n == 0   && return 1
+    n == 1   && return 1/2
+    n.is_odd && return 0
 
-    var log2B = (log(4*Num.tau*n)/2 + n*log(n) - n*log(Num.tau) - n)/log(2)
-
-    local Number!PREC = numify(int(n + log2B) + (n <= 90 ? 18 : 0))
-
-    var K = (n! * 2 / Num.tau**n)
-    var d = 1
-
-    for k in (divisors(n)) {
-        if (is_prime(k + 1)) {
-            d *= k+1
+    var d = 2
+    for k in (divisors(n >> 1)) {
+        var p = (2*k + 1)
+        if (is_prime(p)) {
+            d *= p
         }
     }
 
-    var N = ceil((K * d).root(n - 1))
+    var inv_ln2
+    var prec = do {
+        local Number!PREC = 64
+        var tau = Num.tau
+        inv_ln2 = (1 / log(2))
+        var log2B = (log(4*tau*n)/2 + n*log(n/tau) - n) * inv_ln2
+        max(64, int(ceil(log2B + (log(d) + 2*log(n)) * inv_ln2)) + 32)
+    }
+
+    local Number!PREC = numify(prec)
+
+    var K = (2 * n! / Num.tau**n)
+    var N = int(ceil((K * d).root(n - 1)))
 
     var z = 1
     for p in (primes(N)) {
-        z *= (1 - float(p)**(-n))
+        var p_prec = do {
+            local Number!PREC = 64
+            numify(min(prec, max(64, prec - int(n * log(p) * inv_ln2) + 16)))
+        }
+        var t = do {
+            local Number!PREC = p_prec
+            float(p)**(-n)
+        }
+        z *= (1 - t)
     }
 
-    (-1)**(n/2 + 1) * int(ceil(d * K / z)) / d
+    var num = int(round(d * K / z))
+    (n % 4 == 0 ? -num : num) / d
 }
 
 for n in (0..50) {
-    printf("B%-3d = %s\n", 2*n, bern_from_primes(2*n).as_rat)
+    var t = bern_from_primes(2*n)
+    printf("B%-3d = %s\n", 2*n, t.as_rat)
+    assert_eq(t, bernoulli(2*n))
 }

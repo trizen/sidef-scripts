@@ -1,0 +1,42 @@
+#!/usr/bin/ruby
+
+# Generalized Lucas-Lehmer-style primality test for M = (2^n + c)/k.
+
+func is_generalized_ll_prime(n, c, k = 1) {
+
+    var M = ((1 << n) + c)
+    (M % k == 0) || return false
+
+    var q = idiv(M, k)
+    (q <= 1) && return false
+    (q == 2) && return true
+    q.is_even && return false
+
+    var eps = -1
+
+    var P = 3
+    loop {
+        var D = ((P * P) - 4)
+        var g = gcd(D, q)
+        ((g > 1) && (g < q)) && return false
+        if ((g == 1) && (kronecker(D, q) == -1)) {
+            break
+        }
+        P += 1
+    }
+
+    # Compute V_{2^n}(P, 1) mod q
+    var S = (P % q)
+    n.times {
+        S = mulsubmod(S, S, 2, q)
+    }
+
+    # Compare against V_{|c - k*eps|}(P, 1) mod q
+    S == lucasvmod(P, 1, abs(c - (k * eps)), q)
+}
+
+say ("(2^p + 1)/3 is prime for ", primes(2, 400).grep {|p| ((p % 3) == 1) && is_generalized_ll_prime(p, 1, 3) })
+say ("2^p - 1 is prime for ", primes(3, 1000).grep {|p| is_generalized_ll_prime(p, -1) })
+say ("2^n + 5 is prime for ", (1..400).grep {|n| is_generalized_ll_prime(n, 5) })
+say ("2^n + 3 is prime for ", (1..400).grep {|n| is_generalized_ll_prime(n, 3) })
+say ("2^n + 7 is prime for ", (1..400).grep{|n| is_generalized_ll_prime(n, 7) })
