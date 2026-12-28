@@ -115,7 +115,7 @@ func min_path_sum_astar(grid) {
             var nid = id(nr, nc)
             var tentative = g_score[curr_id] + grid[nr][nc]
 
-            if (!g_score.exists(nid) || tentative < g_score[nid]) {
+            if (!defined(g_score[nid]) || tentative < g_score[nid]) {
                 g_score[nid] = tentative
                 parent[nid]  = curr_id
                 pq.push([nr, nc], tentative)

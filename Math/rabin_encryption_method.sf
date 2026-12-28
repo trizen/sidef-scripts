@@ -33,4 +33,137 @@ modulus.
 # See also:
 #   https://ratthing.com/files/textfiles.com/programming/CRYPTOGRAPHY/rabin-al.txt
 
-# TODO: implement it
+# Extended Euclidean algorithm: returns (g, a, b) such that a*m + b*n = g = gcd(m, n)
+func egcd(m, n) {
+    var (old_r, r) = (m, n)
+    var (old_a, a) = (1, 0)
+    var (old_b, b) = (0, 1)
+
+    while (r != 0) {
+        var (q, rem) = old_r.divmod(r)
+        (old_r, r) = (r, rem)
+        (old_a, a) = (a, old_a - q*a)
+        (old_b, b) = (b, old_b - q*b)
+    }
+
+    return (old_r, old_a, old_b)
+}
+
+# Chinese Remainder Theorem for two coprime moduli:
+# solves x ≡ a1 (mod m1), x ≡ a2 (mod m2)
+func crt(a1, m1, a2, m2) {
+    var (g, u, v) = egcd(m1, m2)
+    if (g != 1) {
+        die "Moduli must be coprime (gcd = #{g})"
+    }
+
+    var n = m1 * m2
+    ((a1 % m1) * (v % m1) * m2 + (a2 % m2) * (u % m2) * m1) % n
+}
+
+# Finds a nontrivial square root of unity gamma mod p*q satisfying:
+#   gamma ≡ -1 (mod p),  gamma ≡ 1 (mod q)
+func find_gamma(p, q) {
+    crt(-1, p, 1, q)
+}
+
+# Builds a simulated black-box square-root oracle P(a) for quadratic residues mod p*q.
+# The factoring routine below only passes a = r^2 mod n and never sees p or q.
+func make_sqrt_oracle(p, q) {
+    var n = p * q
+
+    func(a) {
+        var rp = sqrtmod(a, p)
+        var rq = sqrtmod(a, q)
+
+        if (!defined(rp) || !defined(rq)) {
+            die "#{a} is not a quadratic residue mod #{n}"
+        }
+
+        # Pick one of the four square roots (±x, ±gamma*x) uniformly at random
+        if (rp != 0 && 2.irand == 0) {
+            rp = p - rp
+        }
+        if (rq != 0 && 2.irand == 0) {
+            rq = q - rq
+        }
+
+        crt(rp, p, rq, q)
+    }
+}
+
+# Factors n = p*q using a square-root oracle P mod n.
+# When use_simplified is false, uses EGCD to compute g = y/r mod n and gcd(g - 1, n).
+# When use_simplified is true, computes gcd(y - r, n) directly.
+func rabin_factor(n, oracle, use_simplified = false) {
+    var attempts = 0
+
+    loop {
+        attempts += 1
+
+        # Choose a random r in [1, n - 1] inclusive
+        var r = (1 + (n - 1).irand)
+        var d
+        var inv_r
+
+        if (use_simplified) {
+            d = r.gcd(n)
+        }
+        else {
+            (d, inv_r) = egcd(r, n)
+        }
+
+        # If r shares a factor with n, we already factored n
+        if (d > 1 && d < n) {
+            return (d, n / d, attempts)
+        }
+
+        var y = oracle(r.powmod(2, n))
+        var f
+
+        if (use_simplified) {
+            f = (y - r).gcd(n)
+        }
+        else {
+            var g = (y * (inv_r % n)) % n
+            f = (g - 1).gcd(n)
+        }
+
+        if (f > 1 && f < n) {
+            return (f, n / f, attempts)
+        }
+    }
+}
+
+# --- Demo ---
+var p = random_nbit_prime(64)
+var q = random_nbit_prime(64)
+while (q == p) {
+    q = random_nbit_prime(64)
+}
+
+var n = p * q
+
+# Verify the CRT construction of gamma
+var gamma = find_gamma(p, q)
+assert_eq(gamma.powmod(2, n), 1)
+assert(gamma != 1 && gamma != n - 1)
+assert_eq((gamma - 1).gcd(n), q)
+assert_eq((-gamma - 1).gcd(n), p)
+
+var oracle = make_sqrt_oracle(p, q)
+
+var (f1, f2, tries1) = rabin_factor(n, oracle, false)
+assert_eq(f1 * f2, n)
+assert(f1 > 1 && f1 < n)
+
+var (s1, s2, tries2) = rabin_factor(n, oracle, true)
+assert_eq(s1 * s2, n)
+assert(s1 > 1 && s1 < n)
+
+say "p          = #{p}"
+say "q          = #{q}"
+say "n = p*q    = #{n}"
+say "gamma      = #{gamma}"
+say "Direct     : #{f1} * #{f2} (in #{tries1} attempt(s))"
+say "Simplified : #{s1} * #{s2} (in #{tries2} attempt(s))"
